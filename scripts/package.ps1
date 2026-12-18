@@ -181,8 +181,12 @@ $player = (& $read (Join-Path $root 'docs\PLAYER_README.txt')).Replace('{VERSION
 $player[1] = '=' * $player[0].Length
 $readme = ($player -join "`n") + "`n`n`n$rule`nThird-party notices`n$rule`n`n" + (& $read (Join-Path $root 'THIRD_PARTY_NOTICES.txt')) + "`n`n`n$rule`nLicense: GNU General Public License, version 3`n$rule`n`n" + (& $read $license) + "`n"
 [IO.File]::WriteAllText((Join-Path $out 'README.txt'), $readme.Replace("`n", "`r`n"), (New-Object Text.UTF8Encoding $true))
+if ($NativeCpu) {
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Regaliant-6GB.cmd') -Destination $out
+}
 # Allowlist: nothing else may be in the package.
 $allowed = @($programs.Keys) + @('README.txt') + @($upNames | ForEach-Object { "upscalers\$_" })
+if ($NativeCpu) { $allowed += 'Regaliant-6GB.cmd' }
 $extra = @(Get-ChildItem -Recurse -File $out | Where-Object { $allowed -notcontains $_.FullName.Substring($out.Length + 1) })
 if ($extra.Count -gt 0) { Write-Host "unexpected files in the package: $($extra.FullName -join ', ')"; exit 1 }
 # The symbols: the programs as built and their PDBs, beside the package (tools\symbolize.ps1 reads

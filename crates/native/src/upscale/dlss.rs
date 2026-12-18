@@ -1552,6 +1552,11 @@ impl Dlss {
         Ok(Dlss { set_options, optimal, viewport: 0, given: None, evals: 0, prev_vp: None })
     }
 
+    /// The last successfully configured viewport, for deferred teardown.
+    pub fn configured_viewport(&self) -> Option<u32> {
+        self.given.map(|_| self.viewport)
+    }
+
     fn vp(&self) -> Viewport {
         Viewport { base: Base::new(T_VIEWPORT, 1), value: self.viewport }
     }
@@ -1564,12 +1569,15 @@ impl Dlss {
         if self.given == Some((m, out, auto_exposure, preset)) {
             return Ok(None);
         }
-        let old = self.given.map(|_| self.viewport);
+        let old = self.configured_viewport();
+        let mut next = self.vp();
         if old.is_some() {
-            self.viewport += 1;
+            next.value += 1;
         }
         let o = Self::options(m, out, auto_exposure, preset);
-        check("slDLSSSetOptions", unsafe { (self.set_options)(&self.vp(), &o) })?;
+        check("slDLSSSetOptions", unsafe { (self.set_options)(&next, &o) })?;
+        // A rejected configuration must not lose the old viewport's ID.
+        self.viewport = next.value;
         self.given = Some((m, out, auto_exposure, preset));
         self.evals = 0;
         self.prev_vp = None;
