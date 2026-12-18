@@ -453,9 +453,10 @@ pub struct Reg {
     /// Indices whose view was left null for memory not readable when made: not kept in `made`.
     unreadable_view: HashSet<(u32, u32)>,
     pub images: HashMap<ImageKey, Img>,
-    views: Vec<vk::ImageView>,
+    // Remove only the views of the evicted image, even under heavy VRAM pressure.
+    views: HashSet<vk::ImageView>,
     /// Attachment views by (image, format, level, layer).
-    att: HashMap<(ImageKey, i32, u32, u32), vk::ImageView>,
+    att: HashMap<ImageKey, HashMap<(i32, u32, u32), vk::ImageView>>,
     made_samplers: Vec<vk::Sampler>,
     /// The player's texture filtering and the upscalers' texture bias the samplers were made
     /// for (`samplers_follow`).
@@ -1237,6 +1238,15 @@ fn unit_of(f: vk::Format) -> u32 {
 }
 
 impl Reg {
+    /// A retired image may still be in flight. Keep its attachment views
+    /// until release_unused destroys the views before the retired images.
+    /// Other images at the same guest address still own valid attachments.
+    fn retire_attachments(&mut self, key: &ImageKey) {
+        if let Some(group) = self.att.remove(key) {
+            self.views.extend(group.into_values());
+        }
+    }
+
     /// The indices the title side's registry gave since the last call.
     pub fn register(&mut self, views: Vec<(u32, [u32; 8], View)>, samplers: Vec<(u32, [u32; 4], u8)>) {
         for (i, t, v) in views {
@@ -1412,10 +1422,10 @@ impl Reg {
         let released = self.images.len() as u64;
         unsafe {
             let d = &ex.gpu.device;
-            for v in self.views.drain(..) {
+            for v in self.views.drain() {
                 d.destroy_image_view(v, None);
             }
-            for (_, v) in self.att.drain() {
+            for v in self.att.drain().flat_map(|(_, group)| group.into_values()) {
                 d.destroy_image_view(v, None);
             }
             for (_, (n, v)) in self.dummies.drain() {
@@ -1716,6 +1726,7 @@ impl Reg {
         if !others.is_empty() {
             for o in others.iter().filter(|o| o.width == grown.width && o.height == grown.height && o.ty3d == grown.ty3d && same_class(o.format, grown.format) && o.layers <= grown.layers && o.levels <= grown.levels) {
                 if let Some(img) = self.images.remove(o) {
+                    self.retire_attachments(o);
                     self.retired.push(img);
                     self.stats.superseded += 1;
                     // (Which images a new key retires, and the program whose view asked: a T# of other
@@ -1764,7 +1775,6 @@ impl Reg {
                 }
                 self.linger_begin(None, busy, "a new image of their memory");
             }
-            self.att.retain(|(k, ..), _| k.base != base);
             self.alias.retain(|_, v| v.base != base);
         }
         self.images.insert(grown, Img { n, synced: false, last: self.title_flip, first: self.title_flip });
@@ -2518,11 +2528,8 @@ impl Reg {
             }
             views.extend(vs);
         }
-        let att: Vec<(ImageKey, i32, u32, u32)> = self.att.keys().filter(|a| a.0 == k).copied().collect();
-        for a in att {
-            if let Some(v) = self.att.remove(&a) {
-                views.push(v);
-            }
+        if let Some(group) = self.att.remove(&k) {
+            views.extend(group.into_values());
         }
         views.sort_unstable_by_key(|v| vk::Handle::as_raw(*v));
         views.dedup();
@@ -2532,8 +2539,9 @@ impl Reg {
         }
         self.seqs.remove(&k);
         self.used.remove(&k);
-        let gone: HashSet<vk::ImageView> = views.iter().copied().collect();
-        self.views.retain(|v| !gone.contains(v));
+        for v in &views {
+            self.views.remove(v);
+        }
         let bytes = img.n.held_bytes();
         if view_census() {
             self.vc.alive.remove(&vk::Handle::as_raw(img.n.image));
@@ -2943,7 +2951,7 @@ impl Reg {
                 };
                 self.used.insert(dk);
                 let v = ex.stencil_view(&self.images[&dk].n, vt, comps, base_layer, layers)?;
-                self.views.push(v);
+                self.views.insert(v);
                 self.stats.views += 1;
                 self.stats.stencil_views += 1;
                 ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
@@ -3148,7 +3156,7 @@ impl Reg {
                     }
                     self.vc_note(vimg, p, ns, fresh, i + k, storage);
                 }
-                self.views.push(v);
+                self.views.insert(v);
                 made_views.push(v);
                 self.stats.views += 1;
                 v
@@ -3907,7 +3915,7 @@ impl Reg {
             }
             match r {
                 Ok(v) => {
-                    self.views.push(v);
+                    self.views.insert(v);
                     let users = self.view_users.entry(key).or_default();
                     match users.iter_mut().find(|e| e.0 == i && e.1 == st) {
                         Some(e) => e.2.push(v),
@@ -5657,12 +5665,12 @@ impl Reg {
         let img = &self.images[&k];
         let level = s.mip.min(k.levels.max(1) - 1);
         let layer = if k.ty3d { 0 } else { s.slice.min(k.layers.max(1) - 1) };
-        let ak = (k, s.key.format.as_raw(), level, layer);
-        if let Some(v) = self.att.get(&ak) {
+        let ak = (s.key.format.as_raw(), level, layer);
+        if let Some(v) = self.att.get(&k).and_then(|group| group.get(&ak)) {
             return Ok(*v);
         }
         let v = ex.attachment_view(&img.n, s.key.format, level, layer)?;
-        self.att.insert(ak, v);
+        self.att.entry(k).or_default().insert(ak, v);
         Ok(v)
     }
 
@@ -5834,6 +5842,32 @@ fn past_alloc_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_attachments_wait_for_cleanup_only_once() {
+        use ash::vk::Handle;
+        let mut reg = Reg::default();
+        let key = ImageKey {
+            base: 4096, format: vk::Format::R8_UINT, width: 16, height: 16,
+            layers: 1, levels: 1, ty3d: false, cube: false,
+        };
+        // Another image at the same guest address must keep its own views.
+        let other = ImageKey { width: 32, ..key };
+        let old = vk::ImageView::from_raw(1);
+        let kept = vk::ImageView::from_raw(2);
+        let extra = vk::ImageView::from_raw(3);
+        let slot = (key.format.as_raw(), 0, 0);
+        reg.att.entry(key).or_default().insert(slot, old);
+        reg.att.entry(key).or_default().insert((key.format.as_raw(), 1, 0), extra);
+        reg.att.entry(other).or_default().insert(slot, kept);
+
+        reg.retire_attachments(&key);
+        reg.retire_attachments(&key);
+        assert_eq!(reg.views.len(), 2);
+        assert!(reg.views.contains(&old) && reg.views.contains(&extra));
+        assert_eq!(reg.att.len(), 1);
+        assert_eq!(reg.att[&other][&slot], kept);
+    }
 
     fn t(width: u32, height: u32, ty: u32, depth: u32, max_mip: u32) -> Tsharp {
         let mut t = Tsharp::decode(&[0; 8]);
