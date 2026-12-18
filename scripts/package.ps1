@@ -12,14 +12,15 @@
 # the package.
 # Only the files listed here go in (an allowlist): nothing of the game, no keys, saves, caches
 # or logs, and not NVIDIA's nvngx_dlss.dll (players add their own copy).
-#   .\scripts\package.ps1 [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers] [-Upscalers <dir>]
+#   .\scripts\package.ps1 [-NativeCpu] [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers] [-Upscalers <dir>]
 # -Pgo: dsport.exe built with that profile (profile-guided optimization from scripts\pgo.ps1;
 # the launcher without it).
 # The "upscalers" folder: XeSS, NVIDIA Streamline and FSR as their makers ship them, with their
 # license texts, from local-data\upscalers (scripts\upscalers.ps1); each DLL must carry a valid
 # signature. -NoUpscalers leaves it out.
 # Note: do not use ErrorActionPreference=Stop here; cargo writes progress to stderr.
-param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers, [string]$Upscalers, [string]$SigningKey = $env:REGALIANT_SIGNING_KEY)
+param([switch]$NoBuild, [string]$Pgo, [switch]$NoUpscalers, [string]$Upscalers, [string]$SigningKey = $env:REGALIANT_SIGNING_KEY, [switch]$NativeCpu)
+if ($NativeCpu -and ($NoBuild -or $Pgo)) { throw '-NativeCpu requires a fresh build without -Pgo or -NoBuild' }
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $ver = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
@@ -58,8 +59,24 @@ if (-not $NoBuild) {
     }
   } else {
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
-    & $cargo build --profile dist --locked --target $target -p dsport -p launcher 2>&1 | ForEach-Object { "$_" }
-    $code = $LASTEXITCODE
+    $options = @()
+    $oldLto = $env:CARGO_PROFILE_DIST_LTO
+    $oldUnits = $env:CARGO_PROFILE_DIST_CODEGEN_UNITS
+    try {
+      if ($NativeCpu) {
+        $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', 'target-cpu=native') + $flags) -join [char]0x1f
+        $env:CARGO_PROFILE_DIST_LTO = 'thin'
+        $env:CARGO_PROFILE_DIST_CODEGEN_UNITS = '8'
+        $options = @('-j', '6')
+      }
+      & $cargo build --profile dist --locked --target $target -p dsport -p launcher @options 2>&1 | ForEach-Object { "$_" }
+      $code = $LASTEXITCODE
+    } finally {
+      if ($NativeCpu) {
+        $env:CARGO_PROFILE_DIST_LTO = $oldLto
+        $env:CARGO_PROFILE_DIST_CODEGEN_UNITS = $oldUnits
+      }
+    }
   }
   Pop-Location
   Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
@@ -70,6 +87,7 @@ if (-not $NoBuild) {
 }
 $bin = Join-Path $root "target\$target\dist"
 $name = "Regaliant-$ver"
+if ($NativeCpu) { $name += '-native' }
 $dist = Join-Path $root 'dist'
 $final = Join-Path $dist $name
 # (Built in a fresh staging folder, then swapped in: a launcher still running from the previous
@@ -225,7 +243,7 @@ Write-Host ("package {0}: {1} files, {2:N1} MB; zip {3:N1} MB, SHA-256 {4}; buil
 # half is the publisher's and never in Git: -SigningKey <file>, or REGALIANT_SIGNING_KEY), then
 # checked against the public key the launcher holds. Launchers from 0.1.9 on offer a release as
 # an update only with its <zip>.sig.
-$key = $SigningKey
+$key = if ($NativeCpu) { $null } else { $SigningKey }
 $pub = Join-Path $root 'crates\launcher\update-public-key.pem'
 $sig = "$zip.sig"
 if (Test-Path $sig) { Remove-Item -Force $sig }
