@@ -15,3 +15,13 @@ The launcher and runtime use Rust's `target-cpu=native`, ThinLTO, eight codegen 
 and up to six Cargo jobs. The unsigned archive is `dist\Regaliant-<version>-native.zip`.
 It can require CPU instructions missing on other PCs. Use the default build for distribution.
 The native option cannot be combined with `-NoBuild` or `-Pgo`.
+
+### Optional 6 GB VRAM experiment
+
+Close the launcher and run `Regaliant-6GB.cmd` from the native package.
+This starts the launcher with earlier texture eviction for this process tree only.
+Pressure starts above 82% of the reported video memory budget and ends at 77%.
+Below 68% the cache has room to retain unused images. These are thresholds, not hard limits.
+Compare the same route and graphics settings with a normal launcher start (90/85/75%).
+Watch game FPS before frame generation, 1% lows, and VRAM usage in the log.
+Earlier eviction can increase texture uploads. Restart normally to restore defaults.

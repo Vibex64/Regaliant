@@ -99,9 +99,9 @@ pub fn offers(k: crate::gpu::upscale::Kind) -> bool {
     let known = UPSCALERS_KNOWN.load(Relaxed);
     let env_off = |v: &str| std::env::var(v).ok().as_deref() == Some("0");
     match k {
-        Kind::Fsr => !FAILED[Choice::Fsr as usize].load(Relaxed),
-        Kind::Dlss => !FAILED[Choice::Dlss as usize].load(Relaxed) && if known { SL_DEVICE.load(Relaxed) } else { !env_off("DS_NATIVE_DLSS") && DLSS_FILES.iter().all(|n| lib_dir().join(n).is_file()) },
-        Kind::Xess => !FAILED[Choice::Xess as usize].load(Relaxed) && if known { XESS_DEVICE.load(Relaxed) } else { !env_off("DS_NATIVE_XESS") && lib_dir().join("libxess.dll").is_file() },
+        Kind::Fsr => FAILED.allows(Choice::Fsr),
+        Kind::Dlss => FAILED.allows(Choice::Dlss) && if known { SL_DEVICE.load(Relaxed) } else { !env_off("DS_NATIVE_DLSS") && DLSS_FILES.iter().all(|n| lib_dir().join(n).is_file()) },
+        Kind::Xess => FAILED.allows(Choice::Xess) && if known { XESS_DEVICE.load(Relaxed) } else { !env_off("DS_NATIVE_XESS") && lib_dir().join("libxess.dll").is_file() },
         Kind::Off => false,
     }
 }
@@ -269,12 +269,66 @@ pub static AB_FSR_JIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 
 /// Each upscaler that could not run (said once; the title's TAA then while it is chosen, and the
 /// display mode's sizes the title's again), by `Choice`.
-static FAILED: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+#[derive(Default)]
+struct Failures {
+    disabled: [std::sync::atomic::AtomicBool; 4],
+    cleanup: std::sync::atomic::AtomicBool,
+}
+
+impl Failures {
+    fn mark(&self, c: Choice) -> bool {
+        if c == Choice::Off || self.disabled[c as usize].swap(true, Relaxed) {
+            return false;
+        }
+        if c == Choice::Dlss {
+            self.cleanup.store(true, std::sync::atomic::Ordering::Release);
+        }
+        true
+    }
+
+    fn allows(&self, c: Choice) -> bool {
+        c != Choice::Off && !self.disabled[c as usize].load(Relaxed)
+    }
+}
+
+static FAILED: Failures = Failures {
+    disabled: [const { std::sync::atomic::AtomicBool::new(false) }; 4],
+    cleanup: std::sync::atomic::AtomicBool::new(false),
+};
+
+#[cfg(test)]
+mod failure_tests {
+    use super::{Choice, Failures, Relaxed};
+
+    #[test]
+    fn only_the_first_dlss_failure_requests_teardown() {
+        let failures = Failures::default();
+        assert!(failures.mark(Choice::Fsr));
+        assert!(!failures.cleanup.load(Relaxed));
+        assert!(failures.mark(Choice::Dlss));
+        assert!(failures.cleanup.swap(false, Relaxed));
+        assert!(!failures.mark(Choice::Dlss));
+        assert!(!failures.cleanup.load(Relaxed));
+    }
+
+    #[test]
+    fn recording_failure_disables_only_that_upscaler_for_the_session() {
+        let failures = Failures::default();
+        assert!(failures.allows(Choice::Dlss));
+        assert!(failures.mark(Choice::Dlss));
+        assert!(!failures.mark(Choice::Dlss));
+        assert!(!failures.allows(Choice::Dlss));
+        assert!(failures.allows(Choice::Fsr));
+        assert!(failures.allows(Choice::Xess));
+        assert!(!failures.mark(Choice::Off));
+        assert!(!failures.allows(Choice::Off));
+    }
+}
 
 /// Upscaler `c` stops for the session: the player is told once, in gameplay, by a notice in the
 /// title's HUD (`pcsettings::popup`), as the menu still shows it chosen.
 fn set_failed(c: Choice) {
-    if c == Choice::Off || FAILED[c as usize].swap(true, Relaxed) {
+    if !FAILED.mark(c) {
         return;
     }
     let small = match c {
@@ -290,14 +344,15 @@ fn set_failed(c: Choice) {
 /// upscaler writes the screen's size, `dispmode::upscale_output`).
 pub fn active() -> bool {
     let c = choice();
-    c != Choice::Off && !FAILED[c as usize].load(Relaxed) && (c != Choice::Dlss || SL_DEVICE.load(Relaxed)) && (c != Choice::Xess || XESS_DEVICE.load(Relaxed))
+    FAILED.allows(c) && (c != Choice::Dlss || SL_DEVICE.load(Relaxed)) && (c != Choice::Xess || XESS_DEVICE.load(Relaxed))
 }
 
 /// Whether the executor stops after the title's TAA (`after_taa`): an upscaler runs in its
 /// place, or frame generation (DLSS-G or FSR's) takes the frame's inputs there (the title's TAA
 /// keeps its own picture then).
 pub fn taa_hooked() -> bool {
-    active() || super::framegen::loaded() || super::fsrfg::on()
+    // Consume one more TAA even without frame generation to retire failed DLSS.
+    active() || super::framegen::loaded() || super::fsrfg::on() || FAILED.cleanup.load(Relaxed)
 }
 
 // ---- XeSS (NATIVE-UPSCALERS.md "XeSS") ----
@@ -814,9 +869,6 @@ pub struct Up {
     fsr: Option<Arc<Mutex<Fsr>>>,
     dlss: Option<Arc<Mutex<Dlss>>>,
     xess: Option<Arc<Mutex<Xess>>>,
-    /// Why each upscaler is not used (said once; then the title's TAA alone while it is chosen),
-    /// by `Choice`.
-    failed: [Option<String>; 4],
     /// The upscaler of the last evaluation (a change: a new history).
     last_choice: Choice,
     /// DLSS's mode, render and output sizes last checked against its range (`render_sizes`) and
@@ -1339,14 +1391,13 @@ fn cut_of(c: &crate::jitter::Cam, l: &crate::jitter::Cam) -> Option<String> {
 
 impl Up {
     fn new() -> Up {
-        Up { ui: UiScale { k: None, failed: false, img: None }, fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, chain: Vec::new(), last_cam: None, last_expo: 0.0, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
+        Up { ui: UiScale { k: None, failed: false, img: None }, fsr: None, dlss: None, xess: None, last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, chain: Vec::new(), last_cam: None, last_expo: 0.0, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
     }
 
     /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
     fn fail(&mut self, c: Choice, e: String) {
         crate::warn!("native upscaler: {e}: the title's TAA while {} is chosen", c.name());
         set_failed(c);
-        self.failed[c as usize] = Some(e);
     }
 
     /// Whether the title's TAA at `w`x`h` in flip `flip` is the scene's: the size the display mode
@@ -1366,12 +1417,14 @@ impl Up {
 
     /// Upscaler `c` and the merge, made at their first use: Ok(false) while DLSS waits for its
     /// first frame presented through Streamline.
-    fn ready(&mut self, ex: &mut Exec, c: Choice) -> Result<bool, String> {
-        if let Some(e) = &self.failed[c as usize] {
-            return Err(e.clone());
+    fn ready(&mut self, ex: &mut Exec, c: Choice) -> Result<bool, ()> {
+        // Recording errors arrive on a different thread. Check the same latch
+        // as active() before preparing any resources or scheduling another pass.
+        if !FAILED.allows(c) {
+            return Err(());
         }
         match c {
-            Choice::Off => return Err("no upscaler chosen".into()),
+            Choice::Off => return Err(()),
             Choice::Fsr if self.fsr.is_none() => {
                 let g = &ex.gpu;
                 match Fsr::load(&lib_dir(), &g.instance, g.device.handle(), g.pdev) {
@@ -1381,16 +1434,16 @@ impl Up {
                     }
                     Err(e) => {
                         let e = format!("FSR could not be started: {e}");
-                        self.fail(c, e.clone());
-                        return Err(e);
+                        self.fail(c, e);
+                        return Err(());
                     }
                 }
             }
             Choice::Dlss => {
                 let Some(sl) = SL.get().filter(|_| SL_DEVICE.load(Relaxed)) else {
                     let e = "DLSS is not offered on this PC".to_string();
-                    self.fail(c, e.clone());
-                    return Err(e);
+                    self.fail(c, e);
+                    return Err(());
                 };
                 if !SL_PRESENTED.load(Relaxed) {
                     return Ok(false);
@@ -1405,8 +1458,8 @@ impl Up {
                         }
                         Err(e) => {
                             let e = format!("DLSS could not be started: {e}");
-                            self.fail(c, e.clone());
-                            return Err(e);
+                            self.fail(c, e);
+                            return Err(());
                         }
                     }
                 }
@@ -1414,8 +1467,8 @@ impl Up {
             Choice::Xess if self.xess.is_none() => {
                 let Some(lib) = XESS_LIB.get().filter(|_| XESS_DEVICE.load(Relaxed)) else {
                     let e = "XeSS is not offered on this PC".to_string();
-                    self.fail(c, e.clone());
-                    return Err(e);
+                    self.fail(c, e);
+                    return Err(());
                 };
                 let g = &ex.gpu;
                 let warm = XESS_WARM.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1432,8 +1485,8 @@ impl Up {
                 Ok(m) => self.merge = Some(m),
                 Err(e) => {
                     let e = format!("the upscalers' merge kernel could not be made: {e}");
-                    self.fail(c, e.clone());
-                    return Err(e);
+                    self.fail(c, e);
+                    return Err(());
                 }
             }
         }
@@ -1650,6 +1703,25 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     let up = g.get_or_insert_with(Up::new);
     if ch != Choice::Off && AB_UP_FAIL.swap(0, Relaxed) == 1 {
         up.fail(ch, "a test (`native set upfail 1`)".into());
+    }
+    // Take the failed session once. Read its final viewport only after
+    // earlier queued evaluations have finished, including any size changes.
+    if FAILED.cleanup.swap(false, std::sync::atomic::Ordering::Acquire) {
+        if let Some(session) = up.dlss.take() {
+            ex.retire_fn(Box::new(move || {
+                let viewport = session.lock().unwrap_or_else(|e| e.into_inner()).configured_viewport();
+                // A queued evaluation may have replaced a viewport after the
+                // executor last drained DLSS_STALE. No new session can start.
+                let old = std::mem::take(&mut *DLSS_STALE.lock().unwrap_or_else(|e| e.into_inner()));
+                if let Some(sl) = SL.get() {
+                    for v in old.into_iter().chain(viewport) {
+                        if let Err(e) = sl.free_viewport(v) {
+                            crate::warn!("native upscaler: failed DLSS viewport {v}: {e}");
+                        }
+                    }
+                }
+            }));
+        }
     }
     // (DLSS's viewports left by a change of size, freed once the GPU is past this frame: their
     // last evaluations were recorded before it.)
